@@ -2,6 +2,8 @@ import { AmbaClient, DeviceInfo, SdInfo, DvrFile, TakePhotoResult } from '../com
 import { common } from '@kit.AbilityKit';
 import { promptAction, window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { IjkMediaPlayer, OnPreparedListener, OnErrorListener } from '@ohos/ijkplayer';
 
 const PRIMARY: string = '#F54359';
@@ -46,6 +48,14 @@ struct Index {
   @State isFullscreen: boolean = false;
   @State captureBusy: boolean = false;
   @State recordBusy: boolean = false;
+  @State previewVisible: boolean = false;
+  @State previewName: string = '';
+  @State previewPath: string = '';
+  @State previewIsVideo: boolean = false;
+  @State previewIndex: number = 0;
+  @State previewTotal: number = 0;
+  @State saving: boolean = false;
+  private videoController: VideoController = new VideoController();
 
   aboutToAppear(): void {
     this.ctx = getContext(this) as common.UIAbilityContext;
@@ -66,6 +76,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.previewVisible) {
+      this.closePreview();
+      return true;
+    }
     if (this.isFullscreen) {
       this.exitFullscreen();
       return true;
@@ -264,6 +278,134 @@ struct Index {
       }
     }
     return false;
+  }
+
+  // ---------------- 预览 / 保存到相册 ----------------
+
+  isVideoName(name: string): boolean {
+    return name.toLowerCase().endsWith('.mp4');
+  }
+
+  imageExt(name: string): string {
+    const i = name.lastIndexOf('.');
+    let ext = i >= 0 ? name.substring(i + 1).toLowerCase() : 'jpg';
+    if (ext === 'jpeg') {
+      ext = 'jpg';
+    }
+    if (ext !== 'jpg' && ext !== 'png' && ext !== 'heic') {
+      ext = 'jpg';
+    }
+    return ext;
+  }
+
+  openPreview(f: DvrFile): void {
+    let idx = 0;
+    for (let i = 0; i < this.albumFiles.length; i++) {
+      if (this.albumFiles[i].name === f.name) {
+        idx = i;
+        break;
+      }
+    }
+    this.previewIndex = idx;
+    this.previewTotal = this.albumFiles.length;
+    this.previewName = f.name;
+    this.previewPath = f.path;
+    this.previewIsVideo = this.isVideoName(f.name);
+    this.previewVisible = true;
+  }
+
+  closePreview(): void {
+    try {
+      this.videoController.stop();
+    } catch (e) {
+    }
+    this.previewVisible = false;
+  }
+
+  previewPrev(): void {
+    if (this.previewIndex <= 0 || this.albumFiles.length === 0) {
+      return;
+    }
+    this.previewIndex = this.previewIndex - 1;
+    const f = this.albumFiles[this.previewIndex];
+    this.previewName = f.name;
+    this.previewPath = f.path;
+    this.previewIsVideo = this.isVideoName(f.name);
+  }
+
+  previewNext(): void {
+    if (this.previewIndex >= this.albumFiles.length - 1) {
+      return;
+    }
+    this.previewIndex = this.previewIndex + 1;
+    const f = this.albumFiles[this.previewIndex];
+    this.previewName = f.name;
+    this.previewPath = f.path;
+    this.previewIsVideo = this.isVideoName(f.name);
+  }
+
+  /** 下载到应用沙箱后写入系统相册（需在 SaveButton 授权窗口内调用） */
+  private async saveOneToAlbum(name: string, devicePath: string, isVideo: boolean): Promise<boolean> {
+    if (this.ctx === null) {
+      return false;
+    }
+    const ctx = this.ctx as common.UIAbilityContext;
+    const tempPath = ctx.filesDir + '/_save_' + Date.now() + '_' + name;
+    try {
+      await this.client.download(devicePath, tempPath);
+      const ph = photoAccessHelper.getPhotoAccessHelper(ctx);
+      const dot = name.lastIndexOf('.');
+      const titleBase = dot > 0 ? name.substring(0, dot) : name;
+      const ext = isVideo ? 'mp4' : this.imageExt(name);
+      const uri = await ph.createAsset(
+        isVideo ? photoAccessHelper.PhotoType.VIDEO : photoAccessHelper.PhotoType.IMAGE,
+        ext,
+        { title: 'LynkCo_' + titleBase });
+      const src = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
+      const dst = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE);
+      fileIo.copyFileSync(src.fd, dst.fd);
+      fileIo.closeSync(src);
+      fileIo.closeSync(dst);
+      fileIo.unlinkSync(tempPath);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  async onSaveCurrent(): Promise<void> {
+    if (this.saving || this.previewPath.length === 0) {
+      return;
+    }
+    this.saving = true;
+    const ok = await this.saveOneToAlbum(this.previewName, this.previewPath, this.previewIsVideo);
+    this.saving = false;
+    this.toast(ok ? '已保存到相册' : '保存失败，请重试');
+  }
+
+  async onSaveSelected(): Promise<void> {
+    if (this.saving) {
+      return;
+    }
+    this.saving = true;
+    let ok = 0;
+    let total = 0;
+    for (let i = 0; i < this.albumFiles.length; i++) {
+      const f = this.albumFiles[i];
+      if (this.isSelected(f.name)) {
+        total++;
+        const r = await this.saveOneToAlbum(f.name, f.path, this.isVideoName(f.name));
+        if (r) {
+          ok++;
+        }
+      }
+    }
+    this.saving = false;
+    this.toast('已保存 ' + ok + '/' + total + ' 个文件到相册');
+    if (ok > 0) {
+      this.selectedNames = [];
+      this.editMode = false;
+    }
   }
 
   // ---------------- 实时播放器（ijkplayer） ----------------
@@ -550,25 +692,34 @@ struct Index {
     .onClick(cb)
   }
 
+  switchAlbumKind(idx: number): void {
+    if (this.albumKind === idx) {
+      return;
+    }
+    this.albumKind = idx;
+    this.editMode = false;
+    this.selectedNames = [];
+    this.loadAlbum();
+  }
+
   @Builder AlbumTab(idx: number, label: string) {
     Column({ space: 4 }) {
       Text(label)
         .fontSize(14)
         .fontColor(this.albumKind === idx ? Color.White : GRAY)
+        .padding({ top: 8, bottom: 2 })
+        .onClick(() => {
+          this.switchAlbumKind(idx);
+        })
       Row()
         .width(this.albumKind === idx ? 20 : 0)
         .height(3)
         .backgroundColor(PRIMARY)
         .borderRadius(1.5)
     }
+    .padding({ bottom: 6 })
     .onClick(() => {
-      if (this.albumKind === idx) {
-        return;
-      }
-      this.albumKind = idx;
-      this.editMode = false;
-      this.selectedNames = [];
-      this.loadAlbum();
+      this.switchAlbumKind(idx);
     })
   }
 
@@ -584,18 +735,18 @@ struct Index {
     Row() {
       Text(label)
         .fontSize(15)
-        .fontColor('#111111')
+        .fontColor('#FFFFFF')
       Blank()
       Text(value)
         .fontSize(13)
-        .fontColor(GRAY)
+        .fontColor('#B5B9C0')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .textAlign(TextAlign.End)
       Text('›')
         .fontSize(18)
-        .fontColor('#C0C4CC')
+        .fontColor('#5A5A5A')
         .margin({ left: 4 })
     }
     .width('100%')
@@ -897,6 +1048,17 @@ struct Index {
           .height('100%')
           .objectFit(ImageFit.Cover)
           .backgroundColor('#1A1A1A')
+        if (this.isVideoName(f.name)) {
+          Row() {
+            Image($r('app.media.ic_play'))
+              .width(24)
+              .height(24)
+              .fillColor('rgba(255,255,255,0.9)')
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+        }
         Text(this.fileTime(f.name))
           .fontSize(9)
           .fontColor(Color.White)
@@ -904,9 +1066,9 @@ struct Index {
           .padding({ left: 3, right: 3, top: 1, bottom: 1 })
           .margin({ left: 3, bottom: 3 })
           .borderRadius(2)
-        Row() {
-          Blank()
-          if (this.editMode) {
+        if (this.editMode) {
+          Row() {
+            Blank()
             Image($r('app.media.ic_check'))
               .width(14)
               .height(14)
@@ -914,19 +1076,11 @@ struct Index {
               .padding(3)
               .borderRadius(10)
               .backgroundColor(this.isSelected(f.name) ? PRIMARY : 'rgba(0,0,0,0.35)')
-          } else {
-            Image($r('app.media.ic_download'))
-              .width(14)
-              .height(14)
-              .fillColor(Color.White)
-              .padding(3)
-              .borderRadius(10)
-              .backgroundColor('rgba(0,0,0,0.35)')
           }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+          .padding({ right: 4, top: 4 })
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Top)
-        .padding({ right: 4, top: 4 })
       }
       .width('100%')
       .height('100%')
@@ -937,7 +1091,7 @@ struct Index {
         if (this.editMode) {
           this.toggleSelect(f.name);
         } else {
-          this.download(f);
+          this.openPreview(f);
         }
       })
     }
@@ -1047,13 +1201,21 @@ struct Index {
             .fontSize(13)
             .fontColor(Color.White)
           Blank()
-          Button('下载')
+          SaveButton({
+            icon: SaveIconStyle.FULL_FILLED,
+            text: SaveDescription.SAVE_TO_GALLERY,
+            buttonType: ButtonType.Capsule
+          })
             .height(32)
-            .fontSize(13)
-            .backgroundColor(PRIMARY)
+            .fontSize(12)
             .fontColor(Color.White)
-            .onClick(() => {
-              this.downloadSelected();
+            .backgroundColor(PRIMARY)
+            .onClick((event: ClickEvent, result: SaveButtonOnClickResult) => {
+              if (result === SaveButtonOnClickResult.SUCCESS) {
+                this.onSaveSelected();
+              } else {
+                this.toast('未获得保存授权');
+              }
             })
         }
         .width('100%')
@@ -1092,47 +1254,47 @@ struct Index {
         this.SectionTitle('设备信息')
         Column() {
           this.InfoRow('连接状态', this.status)
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('设备型号', this.fmt(this.deviceInfo.camera_type))
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('固件版本', this.fmt(this.deviceInfo.firm_ver))
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('硬件版本', this.fmt(this.deviceInfo.hardware_ver))
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('序列号', this.fmt(this.deviceInfo.serial_num))
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('参数版本', this.fmt(this.deviceInfo.param_version))
         }
-        .backgroundColor(Color.White)
+        .backgroundColor('#1A1A1A')
         .borderRadius(12)
         .margin({ left: 12, right: 12 })
 
         this.SectionTitle('存储卡')
         Column() {
           this.InfoRow('总容量', this.sdInfo.total_space !== undefined ? this.sdInfo.total_space + ' MB' : '-')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('剩余空间', this.sdInfo.free_space !== undefined ? this.sdInfo.free_space + ' MB' : '-')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('健康状态', this.fmt(this.sdInfo.health_status))
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('剩余寿命', this.fmt(this.sdInfo.residual_life))
         }
-        .backgroundColor(Color.White)
+        .backgroundColor('#1A1A1A')
         .borderRadius(12)
         .margin({ left: 12, right: 12 })
 
         this.SectionTitle('连接')
         Column() {
           this.InfoRow('设备地址', '192.168.42.1:7878')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           Row() {
             Text('RTSP 地址')
               .fontSize(15)
-              .fontColor('#111111')
+              .fontColor('#FFFFFF')
             Blank()
             Text(this.rtspUrl)
               .fontSize(12)
-              .fontColor(GRAY)
+              .fontColor('#B5B9C0')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -1148,7 +1310,7 @@ struct Index {
           .width('100%')
           .height(48)
           .padding({ left: 16, right: 12 })
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           Row({ space: 10 }) {
             Button(this.connected ? '已连接' : (this.connecting ? '连接中…' : '连接设备'))
               .height(36)
@@ -1162,8 +1324,8 @@ struct Index {
             Button('断开')
               .height(36)
               .fontSize(13)
-              .backgroundColor('#EEEEEE')
-              .fontColor('#333333')
+              .backgroundColor('#2A2A2A')
+              .fontColor('#DDDDDD')
               .enabled(this.connected)
               .onClick(() => {
                 this.doDisconnect();
@@ -1171,8 +1333,8 @@ struct Index {
             Button('刷新')
               .height(36)
               .fontSize(13)
-              .backgroundColor('#EEEEEE')
-              .fontColor('#333333')
+              .backgroundColor('#2A2A2A')
+              .fontColor('#DDDDDD')
               .onClick(() => {
                 this.loadAll();
               })
@@ -1180,27 +1342,27 @@ struct Index {
           .width('100%')
           .padding({ left: 16, right: 16, top: 8, bottom: 12 })
         }
-        .backgroundColor(Color.White)
+        .backgroundColor('#1A1A1A')
         .borderRadius(12)
         .margin({ left: 12, right: 12 })
 
         this.SectionTitle('关于')
         Column() {
           this.InfoRow('通信协议', '领克 S1 · Amba TCP 7878')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('媒体协议', 'RTSP(ijkplayer) + HTTP 下载')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('数据来源', '领克 App v4.2.9 脱壳逆向')
-          Divider().color('#F0F0F0').margin({ left: 16 })
+          Divider().color('#2A2A2A').margin({ left: 16 })
           this.InfoRow('版本', '1.1.0')
         }
-        .backgroundColor(Color.White)
+        .backgroundColor('#1A1A1A')
         .borderRadius(12)
         .margin({ left: 12, right: 12 })
 
         Text('提示：先连接记录仪 Wi-Fi，再回到「记录仪」页连接设备')
           .fontSize(11)
-          .fontColor('#A0A0A0')
+          .fontColor('#666666')
           .width('100%')
           .padding({ left: 16, right: 16, top: 16, bottom: 8 })
       }
@@ -1209,32 +1371,127 @@ struct Index {
     }
     .width('100%')
     .layoutWeight(1)
-    .backgroundColor('#F5F6F7')
+    .backgroundColor('#000000')
+  }
+
+  @Builder PreviewOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.previewIsVideo) {
+        Video({
+          src: this.client.deviceUrl(this.previewPath),
+          controller: this.videoController
+        })
+          .autoPlay(true)
+          .controls(true)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Contain)
+      } else {
+        Image(this.client.deviceUrl(this.previewPath))
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Contain)
+      }
+
+      Column() {
+        Row({ space: 8 }) {
+          Image($r('app.media.ic_back'))
+            .width(24)
+            .height(24)
+            .fillColor(Color.White)
+            .onClick(() => {
+              this.closePreview();
+            })
+          Text(this.previewName)
+            .fontSize(12)
+            .fontColor(Color.White)
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          SaveButton({
+            icon: SaveIconStyle.FULL_FILLED,
+            text: SaveDescription.SAVE_TO_GALLERY,
+            buttonType: ButtonType.Capsule
+          })
+            .height(32)
+            .fontSize(12)
+            .fontColor(Color.White)
+            .backgroundColor(PRIMARY)
+            .onClick((event: ClickEvent, result: SaveButtonOnClickResult) => {
+              if (result === SaveButtonOnClickResult.SUCCESS) {
+                this.onSaveCurrent();
+              } else {
+                this.toast('未获得保存授权');
+              }
+            })
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor('#80000000')
+
+        Blank()
+
+        Row({ space: 24 }) {
+          Text('‹')
+            .fontSize(30)
+            .fontColor(this.previewIndex > 0 ? Color.White : '#555555')
+            .onClick(() => {
+              this.previewPrev();
+            })
+          Text((this.previewIndex + 1) + ' / ' + this.previewTotal)
+            .fontSize(12)
+            .fontColor(Color.White)
+          Text('›')
+            .fontSize(30)
+            .fontColor(this.previewIndex < this.previewTotal - 1 ? Color.White : '#555555')
+            .onClick(() => {
+              this.previewNext();
+            })
+        }
+        .width('100%')
+        .height(60)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('#80000000')
+      }
+      .width('100%')
+      .height('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Color.Black)
   }
 
   build() {
-    Column() {
-      if (this.tab === 0) {
-        this.CameraPage()
-      } else if (this.tab === 1) {
-        this.AlbumPage()
-      } else {
-        this.MePage()
-      }
-
-      if (!this.isFullscreen) {
-        Row() {
-          this.TabBarItem(0, $r('app.media.ic_tab_camera'), '记录仪')
-          this.TabBarItem(1, $r('app.media.ic_tab_album'), '图库')
-          this.TabBarItem(2, $r('app.media.ic_tab_me'), '我的')
+    Stack() {
+      Column() {
+        if (this.tab === 0) {
+          this.CameraPage()
+        } else if (this.tab === 1) {
+          this.AlbumPage()
+        } else {
+          this.MePage()
         }
-        .width('100%')
-        .height(58)
-        .backgroundColor(DARK)
+
+        if (!this.isFullscreen) {
+          Row() {
+            this.TabBarItem(0, $r('app.media.ic_tab_camera'), '记录仪')
+            this.TabBarItem(1, $r('app.media.ic_tab_album'), '图库')
+            this.TabBarItem(2, $r('app.media.ic_tab_me'), '我的')
+          }
+          .width('100%')
+          .height(58)
+          .backgroundColor(DARK)
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#000000')
+
+      if (this.previewVisible) {
+        this.PreviewOverlay()
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#000000')
   }
 }
