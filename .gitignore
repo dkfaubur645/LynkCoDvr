@@ -16,3 +16,7 @@
 /.appanalyzer
 /.cache
 *.log
+
+# 本地调试产物：截图、从设备拉取的运行日志
+/.shots/
+/refs/
