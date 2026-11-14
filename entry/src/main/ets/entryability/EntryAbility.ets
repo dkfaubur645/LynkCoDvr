@@ -22,7 +22,7 @@ const DOMAIN = 0x0000;
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
-      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
     } catch (err) {
       hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
     }
@@ -37,13 +37,13 @@ export default class EntryAbility extends UIAbility {
     // Main window is created, set main page for this ability
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
 
-    // Dark status/navigation bars to match the DVR dark UI
+    // 深色外观：黑窗口底 + 白色系统栏图标，避免底部手势条区域露出白边
     try {
       const mainWindow: window.Window = windowStage.getMainWindowSync();
       mainWindow.setWindowSystemBarProperties({
-        statusBarColor: '#111C24',
+        statusBarColor: '#000000',
         statusBarContentColor: '#FFFFFF',
-        navigationBarColor: '#111C24',
+        navigationBarColor: '#000000',
         navigationBarContentColor: '#FFFFFF'
       }).catch(() => {
       });

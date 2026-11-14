@@ -13,6 +13,7 @@ import { socket, http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { AppLog } from './AppLog';
 
 const MAGIC: number[] = [0x41, 0x42, 0x42, 0x43]; // "ABBC"
 const DEFAULT_HOST: string = '192.168.42.1';
@@ -35,7 +36,8 @@ export interface SdInfo {
   free_space?: number;
   total_space?: number;
   health_status?: string;
-  residual_life?: string;
+  /** 设备返回可能是数字（如 94）或字符串（如 "94%"） */
+  residual_life?: string | number;
   rval?: number;
 }
 
@@ -102,6 +104,17 @@ class SendParams {
   client_type?: string;
 }
 
+/** 下载进度回调参数（total 为 -1 表示服务端没给 Content-Length） */
+export interface DlProgress {
+  received: number;
+  total: number;
+}
+
+/** 下载取消令牌：置 cancelled 后 downloadToFd 会中断请求 */
+export class DlControl {
+  cancelled: boolean = false;
+}
+
 export class AmbaClient {
   private host: string = DEFAULT_HOST;
   private port: number = DEFAULT_PORT;
@@ -110,6 +123,9 @@ export class AmbaClient {
   private pending: Map<number, PendingEntry> = new Map<number, PendingEntry>();
   private hbTimer: number = -1;
   private lastMsg1: number = 0;
+  /** 最近一次收到任意帧的时间（用于判断连接是否真的死了） */
+  private lastFrameAt: number = 0;
+  private reconnecting: boolean = false;
 
   /** 会话 token（257 响应 param） */
   token: number = 0;
@@ -124,6 +140,8 @@ export class AmbaClient {
   version: string = '';
   lastTotal: number = 0;
   onState: (s: string) => void = (s: string): void => {};
+  /** 心跳超时自动重连成功后回调（页面用来重新拉数据） */
+  onReconnected: () => void = (): void => {};
 
   // ---------------- 底层 ----------------
 
@@ -188,10 +206,17 @@ export class AmbaClient {
     }
   }
 
-  private onFrame(msgId: number, body: string): void {
-    if (msgId === 1) {
-      this.lastMsg1 = Date.now();
+  private onFrame(headerId: number, body: string): void {
+    this.lastFrameAt = Date.now();
+    // 设备推送（msg_id=7 等）帧头是 0xFFFFFFFF，真实 id 在 JSON 里
+    let msgId: number = headerId;
+    if (headerId > 0x7FFFFFFF) {
+      msgId = this.bodyMsgId(body);
     }
+    if (msgId === 1) {
+      this.lastMsg1 = this.lastFrameAt;
+    }
+    AppLog.instance().proto('Amba', '<<< ' + msgId + ' ' + this.head(body));
     const p: PendingEntry | undefined = this.pending.get(msgId);
     if (p !== undefined) {
       this.pending.delete(msgId);
@@ -200,10 +225,25 @@ export class AmbaClient {
     }
   }
 
+  /** 从响应体里读 msg_id（帧头无效时用） */
+  private bodyMsgId(body: string): number {
+    try {
+      const o = JSON.parse(body) as RvalResult;
+      return o.msg_id !== undefined ? o.msg_id : -1;
+    } catch (err) {
+      return -1;
+    }
+  }
+
+  private head(text: string): string {
+    return text.length > 240 ? text.substring(0, 240) + '…' : text;
+  }
+
   private sendFrame(msgId: number, body: string): void {
     if (this.tcp === null) {
       throw new Error('socket not connected');
     }
+    AppLog.instance().proto('Amba', '>>> ' + msgId + ' ' + this.head(body));
     this.tcp.send({ data: this.encodeFrame(msgId, body) });
   }
 
@@ -227,24 +267,52 @@ export class AmbaClient {
     });
   }
 
+  private requestExtra(msgId: number, extra: Record<string, Object>, timeoutMs: number = 6000): Promise<string> {
+    return new Promise<string>((resolve: (body: string) => void, reject: (e: Error) => void) => {
+      const timer: number = setTimeout(() => {
+        this.pending.delete(msgId);
+        reject(new Error('timeout msg ' + msgId));
+      }, timeoutMs);
+      this.pending.set(msgId, { resolve: resolve, timer: timer });
+      const obj: Record<string, Object> = {
+        'token': this.token,
+        'msg_id': msgId
+      };
+      const keys: string[] = Object.keys(extra);
+      for (let i = 0; i < keys.length; i++) {
+        obj[keys[i]] = extra[keys[i]];
+      }
+      this.sendFrame(msgId, JSON.stringify(obj));
+    });
+  }
+
   // ---------------- 业务 ----------------
 
   async connect(timeoutMs: number = 6000): Promise<void> {
     if (this.tcp !== null) {
       return;
     }
+    const log = AppLog.instance();
+    log.info('Amba', '开始连接 ' + this.host + ':' + this.port);
     const tcp: socket.TCPSocket = socket.constructTCPSocketInstance();
     tcp.on('message', (info: socket.SocketMessageInfo) => {
       this.feed(new Uint8Array(info.message));
     });
     tcp.on('close', () => {
+      log.warn('Amba', 'socket 已关闭');
       this.onState('连接已断开');
       this.stopHeartbeat();
     });
     tcp.on('error', (err: BusinessError) => {
+      log.error('Amba', 'socket 错误: ' + err.message + ' code=' + err.code);
       this.onState('socket 错误: ' + err.message);
     });
-    await tcp.connect({ address: { address: this.host, port: this.port }, timeout: timeoutMs });
+    try {
+      await tcp.connect({ address: { address: this.host, port: this.port }, timeout: timeoutMs });
+    } catch (err) {
+      log.error('Amba', 'TCP 连接失败: ' + (err as Error).message);
+      throw err as Error;
+    }
     this.tcp = tcp;
     await this.handshake(timeoutMs);
   }
@@ -272,15 +340,52 @@ export class AmbaClient {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.lastMsg1 = Date.now();
+    this.lastFrameAt = Date.now();
     this.hbTimer = setInterval(() => {
       this.request(1, null, 'date_time', '', 3000).then((body: string) => {
         // 心跳响应（type=app_status 等），无需处理
       }).catch(() => {
       });
-      if (Date.now() - this.lastMsg1 > 11000) {
-        this.onState('心跳超时');
+      // 以「任意帧」判断连接是否还活着：设备只推送不回 msg_id=1 时不会误重连
+      if (Date.now() - this.lastFrameAt > 30000) {
+        this.onState('连接无响应，正在重连…');
+        this.autoReconnect();
       }
     }, 4000);
+  }
+
+  /** 心跳超时后自动重连一次；失败则交给用户手动重连 */
+  private async autoReconnect(): Promise<void> {
+    if (this.reconnecting) {
+      return;
+    }
+    this.reconnecting = true;
+    this.stopHeartbeat();
+    try {
+      if (this.tcp !== null) {
+        try {
+          await this.tcp.close();
+        } catch (e) {
+        }
+        this.tcp = null;
+      }
+      await this.sleep(600);
+      await this.connect(5000);
+      this.onState('已重连');
+      this.onReconnected();
+    } catch (err) {
+      this.onState('连接已断开');
+    } finally {
+      this.reconnecting = false;
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve: (value: void) => void) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
   }
 
   private stopHeartbeat(): void {
@@ -313,9 +418,103 @@ export class AmbaClient {
     return resp.param !== undefined ? resp.param : [];
   }
 
+  /**
+   * 查询某项设置的可选值（msg 9，原生 GetOptionsJson{options:[...]}）。
+   * 例：g_sensor_sensitity → ["high","mid","low","off"]
+   */
+  async getParamOptions(key: string): Promise<string[]> {
+    const body: string = await this.request(9, key, null, '', 5000);
+    const out: string[] = [];
+    try {
+      const obj = JSON.parse(body) as Record<string, Object>;
+      const arr = obj['options'];
+      if (arr !== undefined && arr !== null) {
+        const list: Array<Object> = arr as Array<Object>;
+        for (let i = 0; i < list.length; i++) {
+          const v: Object = list[i];
+          out.push(typeof v === 'string' ? v as string : JSON.stringify(v));
+        }
+      }
+    } catch (err) {
+    }
+    return out;
+  }
+
   /** 设置单项参数（msg_id=2，type=键名） */
   async setParam(key: string, value: string): Promise<void> {
     await this.request(2, value, key);
+  }
+
+  /** 开关类设置：原生用 "on"/"off"（小写），再兜底 ON/OFF、1/0 */
+  async setParamOnOff(key: string, on: boolean): Promise<boolean> {
+    const values: string[] = on ? ['on', 'ON', '1'] : ['off', 'OFF', '0'];
+    return await this.setParamChecked(key, values);
+  }
+
+  /**
+   * 设置单项参数并校验 rval，主值失败时按备选值重试。
+   * 设备对某些枚举值的大小写/数字形式并不统一（如 ON / 1），这里做兜底。
+   */
+  async setParamChecked(key: string, values: string[]): Promise<boolean> {
+    for (let i = 0; i < values.length; i++) {
+      try {
+        const body: string = await this.request(2, values[i], key, '', 6000);
+        if (this.rvalOk(body)) {
+          return true;
+        }
+      } catch (err) {
+      }
+    }
+    return false;
+  }
+
+  /** 响应体里 rval 为 0（或没有 rval）视为成功 */
+  private rvalOk(body: string): boolean {
+    try {
+      const resp = JSON.parse(body) as RvalResult;
+      return resp.rval === undefined || resp.rval === 0;
+    } catch (err) {
+      return true;
+    }
+  }
+
+  /**
+   * 格式化 SD 卡：原生是 `R(4, "D:", null)`（AmbaUtil.N1），随后等设备回 msg 32（设置成功）。
+   */
+  async formatSd(): Promise<void> {
+    const done: Promise<string> = this.request(32, null, null, '', 20000);
+    this.request(4, 'D:', null, '', 2000).catch(() => {
+    });
+    try {
+      await done;
+    } catch (err) {
+      // 设备可能不回 32，指令已下发，交给页面刷新确认
+    }
+  }
+
+  /**
+   * 修改记录仪 Wi-Fi 密码。
+   * 原生：AmbaUtil.X(ssid, passwd) → msg 1552 {ssid, passwd}；
+   *       AmbaUtil.c0(ssid, passwd, frequency) → msg 1554 {ssid, passwd, frequency:int}（0=2.4G，1=5G）。
+   */
+  async setWifi(ssid: string, passwd: string, frequency: number): Promise<void> {
+    const extra1552: Record<string, Object> = { 'ssid': ssid, 'passwd': passwd };
+    try {
+      const body: string = await this.requestExtra(1552, extra1552, 8000);
+      if (this.rvalOk(body)) {
+        return;
+      }
+    } catch (err) {
+    }
+    const extra1554: Record<string, Object> = {
+      'ssid': ssid,
+      'passwd': passwd,
+      'frequency': frequency
+    };
+    const body2: string = await this.requestExtra(1554, extra1554, 8000);
+    if (!this.rvalOk(body2)) {
+      throw new Error('设备拒绝修改（rval 非 0）');
+    }
   }
 
   /** 抓拍：msg_id=769（设备返回 TakePhotoJson{ url, thumbnailUrl, rval }） */
@@ -367,27 +566,86 @@ export class AmbaClient {
     return 'http://' + this.host + portPart + '/SMCAR/DOWNLOAD/' + devicePath.replace(/^\/+/, '');
   }
 
-  /** 通过 HTTP 下载：http://<host>[:httpFileServer]/SMCAR/DOWNLOAD/<设备完整路径> */
-  async download(devicePath: string, savePath: string): Promise<number> {    const portPart: string = (this.httpFilePort !== 0 && this.httpFilePort !== 80) ? (':' + this.httpFilePort) : '';
-    const url: string = 'http://' + this.host + portPart + '/SMCAR/DOWNLOAD/' + devicePath.replace(/^\/+/, '');
-    const req = http.createHttp();
+  /** 通过 HTTP 下载到沙箱文件：http://<host>[:httpFileServer]/SMCAR/DOWNLOAD/<设备完整路径> */
+  async download(devicePath: string, savePath: string): Promise<number> {
+    const file = fileIo.openSync(savePath,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
     try {
-      const resp = await req.request(url, {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 8000,
-        readTimeout: 60000
-      });
-      if (resp.responseCode !== 200) {
-        throw new Error('HTTP ' + resp.responseCode);
-      }
-      const buf = resp.result as ArrayBuffer;
-      const file = fileIo.openSync(savePath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, buf);
-      fileIo.closeSync(file);
-      return buf.byteLength;
+      return await this.downloadToFd(devicePath, file.fd);
     } finally {
+      fileIo.closeSync(file);
+    }
+  }
+
+  /**
+   * 流式下载并直接写入已打开的文件描述符：收到一块写一块，大视频不会整体读进内存。
+   * 支持进度回调与取消（ctr.cancelled = true 会中断本次请求）。
+   */
+  async downloadToFd(devicePath: string, dstFd: number,
+                     onProgress?: (received: number, total: number) => void,
+                     ctr?: DlControl): Promise<number> {
+    const url: string = this.deviceUrl(devicePath);
+    const req = http.createHttp();
+    let written: number = 0;
+    let stopped: string = '';
+
+    const onData = (chunk: ArrayBuffer): void => {
+      if (stopped.length > 0) {
+        return;
+      }
+      if (ctr !== undefined && ctr.cancelled) {
+        stopped = '已取消';
+        try {
+          req.destroy();
+        } catch (e) {
+        }
+        return;
+      }
+      try {
+        written += fileIo.writeSync(dstFd, chunk);
+      } catch (err) {
+        const e = err as BusinessError;
+        stopped = e.message !== undefined ? e.message : '写入本地文件失败';
+      }
+    };
+    const onProg = (info: http.DataReceiveProgressInfo): void => {
+      if (onProgress !== undefined) {
+        onProgress(info.receiveSize, info.totalSize);
+      }
+    };
+
+    req.on('dataReceive', onData);
+    req.on('dataReceiveProgress', onProg);
+    try {
+      let code: number = 0;
+      try {
+        code = await req.requestInStream(url, {
+          method: http.RequestMethod.GET,
+          connectTimeout: 8000,
+          readTimeout: 120000
+        });
+      } catch (err) {
+        if (ctr !== undefined && ctr.cancelled) {
+          throw new Error('已取消');
+        }
+        throw err as Error;
+      }
+      if (ctr !== undefined && ctr.cancelled) {
+        throw new Error('已取消');
+      }
+      if (code !== 200) {
+        throw new Error('HTTP ' + code);
+      }
+      if (stopped.length > 0) {
+        throw new Error(stopped);
+      }
+      if (written === 0) {
+        throw new Error('空响应');
+      }
+      return written;
+    } finally {
+      req.off('dataReceive', onData);
+      req.off('dataReceiveProgress', onProg);
       req.destroy();
     }
   }
